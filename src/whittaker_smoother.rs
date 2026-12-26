@@ -231,21 +231,16 @@ impl WhittakerSmoother {
                 y_input.len(),
             ));
         }
-        return if self.weights_mat.is_some() {
-            Ok(self.ldl.solve(
-                self.weights_mat
-                    .as_ref()
-                    .unwrap()
-                    .diag()
-                    .data()
-                    .iter()
-                    .zip(y_input)
-                    .map(|(a, b)| a * b)
-                    .collect::<Vec<f64>>(),
-            ))
+        if let Some(weights_mat) = self.weights_mat.as_ref() {
+            let weights = weights_mat.data();
+            let mut weighted_y = Vec::with_capacity(self.data_length);
+            for (&w, &y) in weights.iter().zip(y_input.iter()) {
+                weighted_y.push(w * y);
+            }
+            Ok(self.ldl.solve(weighted_y))
         } else {
             Ok(self.ldl.solve(y_input))
-        };
+        }
     }
 
     /// Run parallel Whittaker-Eilers smoothing and interpolation for multiple data series
@@ -294,9 +289,6 @@ impl WhittakerSmoother {
         }
 
         let smoothed_series = self.smooth(y_input)?;
-        let smoothed_dvec = DVector::from_vec(smoothed_series.clone());
-        let y_input_dvec = DVector::from_vec(y_input.to_vec());
-        let identity_dvec = DVector::from_element(self.data_length, 1.0);
 
         if self.data_length > 100 {
             let n = 100;
@@ -372,30 +364,37 @@ impl WhittakerSmoother {
             let vk = v[k - 1];
             let h1k1 = h1[k1 - 1];
 
-            let h = match self.weights_mat.as_ref() {
-                Some(x) => f
-                    .iter()
-                    .zip(x.diag().data())
-                    .map(|(index, weight)| weight * h1[*index] * vk / h1k1)
-                    .collect::<Vec<f64>>(),
-                None => f
-                    .iter()
-                    .map(|index| h1[*index] * vk / h1k1)
-                    .collect::<Vec<f64>>(),
+            let scale = vk / h1k1;
+            let cve = match self.weights_mat.as_ref() {
+                Some(x) => {
+                    let weights = x.data();
+                    let mut sum_sq = 0.0;
+                    let mut sum_w = 0.0;
+                    for (((&y, &s), &idx), &w) in y_input
+                        .iter()
+                        .zip(smoothed_series.iter())
+                        .zip(f.iter())
+                        .zip(weights.iter())
+                    {
+                        let r = (y - s) / (1.0 - w * h1[idx] * scale);
+                        sum_sq += r * r * w;
+                        sum_w += w;
+                    }
+                    (sum_sq / sum_w).sqrt()
+                }
+                None => {
+                    let mut sum_sq = 0.0;
+                    for ((&y, &s), &idx) in y_input
+                        .iter()
+                        .zip(smoothed_series.iter())
+                        .zip(f.iter())
+                    {
+                        let r = (y - s) / (1.0 - h1[idx] * scale);
+                        sum_sq += r * r;
+                    }
+                    (sum_sq / self.data_length as f64).sqrt()
+                }
             };
-
-            let h = DVector::from_vec(h);
-
-            let r = (y_input_dvec - smoothed_dvec).component_div(&(identity_dvec - h));
-            let weights_vec = self
-                .weights_mat
-                .as_ref()
-                .map(|x| DVector::from_row_slice(x.diag().data()));
-            let cve = match weights_vec.as_ref() {
-                Some(weights) => (r.transpose() * r.component_mul(weights)).sum() / weights.sum(),
-                None => (r.transpose() * r).sum() / self.data_length as f64,
-            }
-            .sqrt();
 
             Ok(CrossValidationResult {
                 lambda: self.get_lambda(),
@@ -403,7 +402,7 @@ impl WhittakerSmoother {
                 cross_validation_error: cve,
             })
         } else {
-            let mut hat_matrix = DMatrix::from_iterator(
+            let hat_matrix = DMatrix::from_iterator(
                 self.to_solve.rows(),
                 self.to_solve.cols(),
                 self.to_solve.to_dense().into_iter(),
@@ -412,22 +411,33 @@ impl WhittakerSmoother {
             .solve(&DMatrix::identity(self.data_length, self.data_length))
             .ok_or_else(|| WhittakerError::MatrixNotInvertible)?;
 
-            let weights_vec = self
-                .weights_mat
-                .as_ref()
-                .map(|x| DVector::from_row_slice(x.diag().data()));
-
-            if weights_vec.is_some() {
-                hat_matrix *= DMatrix::from_diagonal(weights_vec.as_ref().unwrap());
-            }
-            let r = (y_input_dvec - smoothed_dvec)
-                .component_div(&(identity_dvec - hat_matrix.diagonal())); // TODO! Investigate using I - trace(hat_matrix)/ N. Can lead to less undersmoothing. Way to avoid solver/inverse?
-
-            let cve = match weights_vec.as_ref() {
-                Some(weights) => (r.transpose() * r.component_mul(weights)).sum() / weights.sum(),
-                None => (r.transpose() * r).sum() / self.data_length as f64,
-            }
-            .sqrt();
+            let hat_diag = hat_matrix.diagonal();
+            let cve = match self.weights_mat.as_ref() {
+                Some(x) => {
+                    let weights = x.data();
+                    let mut sum_sq = 0.0;
+                    let mut sum_w = 0.0;
+                    for (i, ((&y, &s), &w)) in y_input
+                        .iter()
+                        .zip(smoothed_series.iter())
+                        .zip(weights.iter())
+                        .enumerate()
+                    {
+                        let r = (y - s) / (1.0 - hat_diag[i] * w);
+                        sum_sq += r * r * w;
+                        sum_w += w;
+                    }
+                    (sum_sq / sum_w).sqrt()
+                }
+                None => {
+                    let mut sum_sq = 0.0;
+                    for (i, (&y, &s)) in y_input.iter().zip(smoothed_series.iter()).enumerate() {
+                        let r = (y - s) / (1.0 - hat_diag[i]);
+                        sum_sq += r * r;
+                    }
+                    (sum_sq / self.data_length as f64).sqrt()
+                }
+            };
 
             Ok(CrossValidationResult {
                 lambda: self.get_lambda(),
